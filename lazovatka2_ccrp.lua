@@ -1,4 +1,4 @@
--- Единый ESP + Авто-баллистика (!сбрось бомбу!) для Lazovatka 2 (Arceus X Neo)
+-- Единый Tracker + CCRP (!сбрось бомбу!) для Lazovatka 2 (Arceus X Neo)
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
@@ -9,25 +9,30 @@ local localPlayer = Players.LocalPlayer
 local SEARCH_ROOT = Workspace
 local Camera = Workspace.CurrentCamera
 
--- Калибровка масштаба: 1 stud ≈ 0.28 m => * 1.008 для km/h
 local STUDS_TO_METERS = 0.28
 local SHOW_STUDS_IN_PARENTHESES = false
 
--- Тайминги оповещения и очистки невзорвавшихся боеприпасов
-local ALERT_HOLD_TIME = 3.0
-local DUD_TIMEOUT = 30.0
-local DUD_HEIGHT_TOLERANCE = 0.6
+-- Настраиваемые параметры (меняются и через меню)
+local alertHoldTime = 3.0
+local dudTimeout = 30.0
+local dudHeightTolerance = 0.6
+local climbRespawnStuds = 5.0
+local showTargetMarker = true
+local autoAltEnabled = true
 
--- Твои ориентиры скоростей (в km/h)
-local BOMB_MIN_KMH, BOMB_MAX_KMH = 350, 450
-local ROCKET_MIN_KMH, ROCKET_MAX_KMH = 700, 900
+-- Ориентиры высоты полёта по режимам (в метрах, используются при AUTO ALT: OFF)
+local TARGET_ALTITUDES_M = {
+	AUTO = 650,
+	FAB = 450,
+	ROCKET = 950,
+}
+local customTargetAltM = nil
+local smoothAutoAltM = nil
 
 local TARGET_KEYS = {
 	"ballisticrocketm",
 	"ballisticrocket",
-	"banderol",
 	"x101",
-	"h1",
 	"s8000",
 	"58000",
 	"kab500kr",
@@ -37,22 +42,10 @@ local TARGET_KEYS = {
 	"umpk",
 }
 
-local ROCKET_KEYS = {
-	ballisticrocketm = true,
-	ballisticrocket = true,
-	banderol = true,
-	x101 = true,
-	h1 = true,
-	s8000 = true,
-	["58000"] = true,
-}
-
 local COLORS = {
 	ballisticrocketm = Color3.fromRGB(255, 60, 130),
 	ballisticrocket = Color3.fromRGB(255, 60, 130),
-	banderol = Color3.fromRGB(60, 235, 195),
 	x101 = Color3.fromRGB(255, 70, 70),
-	h1 = Color3.fromRGB(255, 70, 70),
 	s8000 = Color3.fromRGB(255, 165, 40),
 	["58000"] = Color3.fromRGB(255, 165, 40),
 	kab500kr = Color3.fromRGB(190, 110, 255),
@@ -65,9 +58,7 @@ local COLORS = {
 local DISPLAY_NAMES = {
 	ballisticrocketm = "BallisticRocketM",
 	ballisticrocket = "BallisticRocket",
-	banderol = "Banderol",
 	x101 = "X-101",
-	h1 = "H1",
 	s8000 = "S8000",
 	["58000"] = "S8000",
 	kab500kr = "KAB-500KR",
@@ -101,35 +92,35 @@ if oldUi then oldUi:Destroy() end
 local espEnabled = true
 local tracked = {}
 local pending = {}
-local ignoredDuds = setmetatable({}, { __mode = "k" })
-
-local lastDropInfo = {
-	key = nil,
-	kind = "BOMB",
-	speedSts = 0,
-	time = 0,
-}
+local duds = {} -- [inst] = { key = key, y = number }
 
 local alertUntil = 0
-local alertTag = "BOMB"
+local alertMode = "AUTO"
+local alertMeters = 0
 
--- ===== UI =====
+-- Стабилизация дистанции и курса
+local smoothRemainingMeters = nil
+local lastDisplayedMeters = nil
+local smoothHorizVel = Vector3.zero
+local hasSmoothVel = false
+
+-- ===== UI (Arceus X Neo) =====
 local uiGui = Instance.new("ScreenGui")
 uiGui.Name = "NeoEspToggleGui"
 uiGui.ResetOnSpawn = false
 uiGui.Parent = parentGui
 
-local function makeBtn(name, text, yPos, color)
+local function makeBtn(name, text, yPos, color, parent)
 	local btn = Instance.new("TextButton")
 	btn.Name = name
-	btn.Size = UDim2.fromOffset(124, 34)
+	btn.Size = UDim2.fromOffset(124, 32)
 	btn.Position = UDim2.fromOffset(16, yPos)
 	btn.BackgroundColor3 = color
 	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 12
+	btn.TextSize = 11
 	btn.Text = text
-	btn.Parent = uiGui
+	btn.Parent = parent or uiGui
 
 	local corner = Instance.new("UICorner")
 	corner.CornerRadius = UDim.new(0, 8)
@@ -143,15 +134,57 @@ local function makeBtn(name, text, yPos, color)
 	return btn
 end
 
+local function makeDraggable(frameOrBtn, handle, onClick)
+	local dragging, dragStart, startPos, moved = false, nil, nil, false
+	local target = handle or frameOrBtn
+
+	target.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			moved = false
+			dragStart = input.Position
+			startPos = frameOrBtn.Position
+		end
+	end)
+
+	target.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			if delta.Magnitude > 6 then moved = true end
+			frameOrBtn.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + delta.X,
+				startPos.Y.Scale, startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+
+	if onClick and target:IsA("GuiButton") then
+		target.MouseButton1Click:Connect(function()
+			if not moved then onClick() end
+		end)
+	end
+end
+
 local toggleBtn = makeBtn("ToggleButton", "ESP: ON", 140, Color3.fromRGB(28, 130, 72))
-local targetBtn = makeBtn("SetTargetButton", "SET TARGET", 180, Color3.fromRGB(45, 55, 85))
+local targetBtn = makeBtn("SetTargetButton", "SET TARGET", 178, Color3.fromRGB(45, 55, 85))
+
+local profiles = { "AUTO", "FAB", "ROCKET" }
+local profileIndex = 1
+local profileBtn = makeBtn("ProfileButton", "MODE: AUTO", 216, Color3.fromRGB(65, 48, 95))
+local menuBtn = makeBtn("MenuButton", "MENU", 254, Color3.fromRGB(38, 44, 62))
 
 local alertLabel = Instance.new("TextLabel")
 alertLabel.Name = "DropAlertLabel"
-alertLabel.Size = UDim2.new(0, 460, 0, 64)
+alertLabel.Size = UDim2.new(0, 460, 0, 62)
 alertLabel.Position = UDim2.new(0.5, -230, 0.08, 0)
 alertLabel.BackgroundColor3 = Color3.fromRGB(200, 30, 30)
-alertLabel.BackgroundTransparency = 0.18
+alertLabel.BackgroundTransparency = 0.2
 alertLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 alertLabel.Font = Enum.Font.GothamBlack
 alertLabel.TextSize = 30
@@ -163,11 +196,92 @@ local alertCorner = Instance.new("UICorner")
 alertCorner.CornerRadius = UDim.new(0, 12)
 alertCorner.Parent = alertLabel
 
--- ===== Цель и метка CCRP с надписью КРН =====
+-- ===== Меню настроек =====
+local menuPanel = Instance.new("Frame")
+menuPanel.Name = "SettingsMenu"
+menuPanel.Size = UDim2.fromOffset(262, 368)
+menuPanel.Position = UDim2.fromOffset(152, 140)
+menuPanel.BackgroundColor3 = Color3.fromRGB(18, 21, 30)
+menuPanel.BackgroundTransparency = 0.08
+menuPanel.Visible = false
+menuPanel.Parent = uiGui
+
+local menuCorner = Instance.new("UICorner")
+menuCorner.CornerRadius = UDim.new(0, 10)
+menuCorner.Parent = menuPanel
+
+local menuStroke = Instance.new("UIStroke")
+menuStroke.Color = Color3.fromRGB(120, 140, 190)
+menuStroke.Transparency = 0.5
+menuStroke.Thickness = 1
+menuStroke.Parent = menuPanel
+
+local menuHeader = Instance.new("TextLabel")
+menuHeader.Size = UDim2.new(1, -16, 0, 28)
+menuHeader.Position = UDim2.fromOffset(8, 6)
+menuHeader.BackgroundTransparency = 1
+menuHeader.TextColor3 = Color3.fromRGB(235, 240, 255)
+menuHeader.Font = Enum.Font.GothamBold
+menuHeader.TextSize = 13
+menuHeader.TextXAlignment = Enum.TextXAlignment.Left
+menuHeader.Text = "CCRP & ESP MENU"
+menuHeader.Parent = menuPanel
+
+makeDraggable(menuPanel, menuHeader)
+
+local function makeMenuBtn(text, order, color, callback)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -16, 0, 30)
+	btn.Position = UDim2.fromOffset(8, 38 + (order - 1) * 35)
+	btn.BackgroundColor3 = color
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.Text = text
+	btn.Parent = menuPanel
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 7)
+	corner.Parent = btn
+
+	btn.MouseButton1Click:Connect(function()
+		callback(btn)
+	end)
+	return btn
+end
+
+-- ===== CCRP: цель и метка КРН =====
 local targetPos = nil
 local targetMarker = nil
 local targetBillboard = nil
 local targetLabel = nil
+
+local function computeAutoAltitudeM(mode, horizSpeedStudsPerSec)
+	local speedKmh = horizSpeedStudsPerSec * STUDS_TO_METERS * 3.6
+	local g = math.max(Workspace.Gravity, 1)
+	local gravFactor = 196.2 / g -- нормализация к стандартной гравитации Roblox
+	local modeFactor = (mode == "ROCKET") and 1.35 or (mode == "FAB" and 0.78 or 1.0)
+	local rawAltM = (speedKmh * 1.15 + 180) * modeFactor * gravFactor
+	return math.clamp(rawAltM, 250, 2400)
+end
+
+local function getRequiredAltitudeM(mode, horizSpeedStudsPerSec, dt)
+	if autoAltEnabled then
+		local targetAlt = computeAutoAltitudeM(mode, horizSpeedStudsPerSec)
+		if smoothAutoAltM == nil then
+			smoothAutoAltM = targetAlt
+		else
+			local alpha = math.clamp(dt * 2.5, 0.02, 0.25)
+			smoothAutoAltM = smoothAutoAltM + (targetAlt - smoothAutoAltM) * alpha
+		end
+		return smoothAutoAltM
+	end
+
+	if customTargetAltM ~= nil then
+		return customTargetAltM
+	end
+	return TARGET_ALTITUDES_M[mode] or 650
+end
 
 local function ensureTargetMarker()
 	if not targetMarker then
@@ -187,7 +301,7 @@ local function ensureTargetMarker()
 		targetBillboard = Instance.new("BillboardGui")
 		targetBillboard.Name = "CCRP_TargetInfo"
 		targetBillboard.Adornee = targetMarker
-		targetBillboard.Size = UDim2.fromOffset(250, 68)
+		targetBillboard.Size = UDim2.fromOffset(275, 82)
 		targetBillboard.StudsOffset = Vector3.new(0, 9, 0)
 		targetBillboard.AlwaysOnTop = true
 		targetBillboard.Parent = visualFolder
@@ -200,7 +314,7 @@ local function ensureTargetMarker()
 		targetLabel.Font = Enum.Font.Code
 		targetLabel.TextSize = 12
 		targetLabel.TextWrapped = true
-		targetLabel.Text = "КРН: --\nДо сброса: -- м"
+		targetLabel.Text = "КРН: AUTO\nДо сброса: -- м\nALT: -- м (AUTO)"
 		targetLabel.Parent = targetBillboard
 
 		local corner = Instance.new("UICorner")
@@ -209,103 +323,23 @@ local function ensureTargetMarker()
 	end
 end
 
+local function syncTargetMarkerVisibility()
+	local visible = espEnabled and showTargetMarker and (targetPos ~= nil)
+	if targetMarker then
+		targetMarker.Transparency = visible and 0.35 or 1
+	end
+	if targetBillboard then
+		targetBillboard.Enabled = visible
+	end
+end
+
 local function updateTargetMarker(pos)
 	ensureTargetMarker()
 	targetMarker.Position = pos
-	targetMarker.Transparency = espEnabled and 0.35 or 1
-	if targetBillboard then
-		targetBillboard.Enabled = espEnabled
-	end
+	syncTargetMarkerVisibility()
 end
 
--- Перетаскивание кнопки ESP: ON/OFF (тач + мышь)
-do
-	local dragging, dragStart, startPos, moved = false, nil, nil, false
-
-	toggleBtn.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			moved = false
-			dragStart = input.Position
-			startPos = toggleBtn.Position
-		end
-	end)
-
-	toggleBtn.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			local delta = input.Position - dragStart
-			if delta.Magnitude > 6 then moved = true end
-			toggleBtn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-		end
-	end)
-
-	UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = false
-		end
-	end)
-
-	local function setVisualsVisible(state)
-		for inst, data in pairs(tracked) do
-			if inst and inst.Parent then
-				data.box.Visible = state
-				data.gui.Enabled = state
-				if state then
-					data.lastPos = inst:IsA("Model") and inst:GetPivot().Position or data.lastPos
-					data.lastTime = os.clock()
-					data.smoothSpeed = 0
-					data.stuckAnchorY = data.lastPos.Y
-					data.stuckSince = os.clock()
-				end
-			end
-		end
-		if targetMarker and targetPos then
-			targetMarker.Transparency = state and 0.35 or 1
-		end
-		if targetBillboard and targetPos then
-			targetBillboard.Enabled = state
-		end
-	end
-
-	toggleBtn.MouseButton1Click:Connect(function()
-		if moved then return end
-		espEnabled = not espEnabled
-		toggleBtn.Text = espEnabled and "ESP: ON" or "ESP: OFF"
-		toggleBtn.BackgroundColor3 = espEnabled and Color3.fromRGB(28, 130, 72) or Color3.fromRGB(145, 42, 42)
-		setVisualsVisible(espEnabled)
-		if not espEnabled then
-			alertLabel.Visible = false
-			alertUntil = 0
-		end
-	end)
-end
-
-targetBtn.MouseButton1Click:Connect(function()
-	local cam = Workspace.CurrentCamera
-	if not cam then return end
-	Camera = cam
-
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	if localPlayer.Character then
-		params.FilterDescendantsInstances = { localPlayer.Character, visualFolder }
-	end
-	local result = Workspace:Raycast(cam.CFrame.Position, cam.CFrame.LookVector * 12000, params)
-	if result then
-		targetPos = result.Position
-		updateTargetMarker(targetPos)
-		targetBtn.Text = "TARGET OK"
-		targetBtn.BackgroundColor3 = Color3.fromRGB(35, 115, 70)
-	else
-		targetBtn.Text = "NO HIT"
-		task.delay(1, function()
-			targetBtn.Text = "SET TARGET"
-			targetBtn.BackgroundColor3 = Color3.fromRGB(45, 55, 85)
-		end)
-	end
-end)
-
--- ===== Поиск и ESP =====
+-- ===== ESP боеприпасов =====
 local function normalizeName(name)
 	local s = string.lower(tostring(name))
 	s = string.gsub(s, "%s*%b()", "")
@@ -357,14 +391,7 @@ local function getAnchorPart(inst)
 	return nil
 end
 
-local function classifyMunition(key)
-	if key and ROCKET_KEYS[key] then
-		return "ROCKET"
-	end
-	return "BOMB"
-end
-
-local function removeTracked(inst, markAsDud)
+local function removeTracked(inst, markAsDud, key, yPos)
 	local data = tracked[inst]
 	if data then
 		pcall(function() data.box:Destroy() end)
@@ -373,32 +400,18 @@ local function removeTracked(inst, markAsDud)
 	end
 	pending[inst] = nil
 	if markAsDud then
-		ignoredDuds[inst] = true
-	end
-end
-
-local function recordDrop(inst, key, part)
-	local char = localPlayer.Character
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not root or not part then return end
-	if (part.Position - root.Position).Magnitude <= 320 then
-		local vel = part.AssemblyLinearVelocity
-		local spd = vel and vel.Magnitude or 0
-		lastDropInfo.key = key
-		lastDropInfo.kind = classifyMunition(key)
-		lastDropInfo.speedSts = spd
-		lastDropInfo.time = os.clock()
+		duds[inst] = { key = key, y = yPos or 0 }
 	end
 end
 
 local function attachVisuals(inst, key)
-	if tracked[inst] or ignoredDuds[inst] or not inst.Parent then return end
+	if tracked[inst] or duds[inst] or not inst.Parent then return end
 	local part = getAnchorPart(inst)
 	if not part then
 		if not pending[inst] then
 			pending[inst] = key
 			inst.DescendantAdded:Connect(function(d)
-				if pending[inst] and not ignoredDuds[inst] and d:IsA("BasePart") then
+				if pending[inst] and not duds[inst] and d:IsA("BasePart") then
 					local k = pending[inst]
 					pending[inst] = nil
 					task.defer(function() attachVisuals(inst, k) end)
@@ -458,69 +471,163 @@ local function attachVisuals(inst, key)
 		stuckAnchorY = startPos.Y,
 		stuckSince = now,
 	}
-
-	recordDrop(inst, key, part)
 end
 
 local function tryTrack(obj)
 	if not (obj:IsA("Model") or obj:IsA("BasePart")) then return end
-	if tracked[obj] or ignoredDuds[obj] or isInsideTrackedModel(obj) then return end
+	if tracked[obj] or duds[obj] or isInsideTrackedModel(obj) then return end
 	local key = matchKey(obj.Name)
 	if key then attachVisuals(obj, key) end
 end
+
+-- Действия кнопок и меню
+local function setVisualsVisible(state)
+	for inst, data in pairs(tracked) do
+		if inst and inst.Parent then
+			data.box.Visible = state
+			data.gui.Enabled = state
+			if state then
+				data.lastPos = inst:IsA("Model") and inst:GetPivot().Position or data.lastPos
+				data.lastTime = os.clock()
+				data.smoothSpeed = 0
+				data.stuckAnchorY = data.lastPos.Y
+				data.stuckSince = os.clock()
+			end
+		end
+	end
+	syncTargetMarkerVisibility()
+end
+
+local function toggleEsp()
+	espEnabled = not espEnabled
+	toggleBtn.Text = espEnabled and "ESP: ON" or "ESP: OFF"
+	toggleBtn.BackgroundColor3 = espEnabled and Color3.fromRGB(28, 130, 72) or Color3.fromRGB(145, 42, 42)
+	setVisualsVisible(espEnabled)
+	if not espEnabled then
+		alertLabel.Visible = false
+		alertUntil = 0
+		smoothRemainingMeters = nil
+		lastDisplayedMeters = nil
+	end
+end
+
+local function cycleMode()
+	profileIndex = (profileIndex % #profiles) + 1
+	profileBtn.Text = "MODE: " .. profiles[profileIndex]
+	smoothRemainingMeters = nil
+	smoothAutoAltM = nil
+end
+
+makeDraggable(toggleBtn, toggleBtn, toggleEsp)
+
+profileBtn.MouseButton1Click:Connect(cycleMode)
+
+menuBtn.MouseButton1Click:Connect(function()
+	menuPanel.Visible = not menuPanel.Visible
+	menuBtn.BackgroundColor3 = menuPanel.Visible and Color3.fromRGB(70, 110, 190) or Color3.fromRGB(38, 44, 62)
+end)
+
+targetBtn.MouseButton1Click:Connect(function()
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+	Camera = cam
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	if localPlayer.Character then
+		params.FilterDescendantsInstances = { localPlayer.Character, visualFolder }
+	end
+	local result = Workspace:Raycast(cam.CFrame.Position, cam.CFrame.LookVector * 12000, params)
+	if result then
+		targetPos = result.Position
+		smoothRemainingMeters = nil
+		lastDisplayedMeters = nil
+		updateTargetMarker(targetPos)
+		targetBtn.Text = "TARGET OK"
+		targetBtn.BackgroundColor3 = Color3.fromRGB(35, 115, 70)
+	else
+		targetBtn.Text = "NO HIT"
+		task.delay(1, function()
+			targetBtn.Text = "SET TARGET"
+			targetBtn.BackgroundColor3 = Color3.fromRGB(45, 55, 85)
+		end)
+	end
+end)
+
+local holdPresets = { 3.0, 5.0, 1.0 }
+local holdIdx = 1
+makeMenuBtn("CCRP HOLD: 3s", 1, Color3.fromRGB(52, 60, 82), function(btn)
+	holdIdx = (holdIdx % #holdPresets) + 1
+	alertHoldTime = holdPresets[holdIdx]
+	btn.Text = string.format("CCRP HOLD: %.0fs", alertHoldTime)
+end)
+
+local dudPresets = { 30, 15, 60 }
+local dudIdx = 1
+makeMenuBtn("DUD TIME: 30s", 2, Color3.fromRGB(52, 60, 82), function(btn)
+	dudIdx = (dudIdx % #dudPresets) + 1
+	dudTimeout = dudPresets[dudIdx]
+	btn.Text = string.format("DUD TIME: %ds", dudTimeout)
+end)
+
+local climbPresets = { 5, 15, 30 }
+local climbIdx = 1
+makeMenuBtn("CLIMB RETURN: 5st", 3, Color3.fromRGB(52, 60, 82), function(btn)
+	climbIdx = (climbIdx % #climbPresets) + 1
+	climbRespawnStuds = climbPresets[climbIdx]
+	btn.Text = string.format("CLIMB RETURN: %dst", climbRespawnStuds)
+end)
+
+local altPresets = { nil, 350, 450, 650, 950, 1200 }
+local altIdx = 1
+local altPresetBtn = makeMenuBtn("TARGET ALT: AUTO", 4, Color3.fromRGB(48, 76, 108), function(btn)
+	altIdx = (altIdx % #altPresets) + 1
+	customTargetAltM = altPresets[altIdx]
+	btn.Text = customTargetAltM and string.format("TARGET ALT: %d м", customTargetAltM) or "TARGET ALT: AUTO"
+end)
+
+makeMenuBtn("АВТО РАСЧЁТ ВЫСОТЫ: ON", 5, Color3.fromRGB(36, 118, 92), function(btn)
+	autoAltEnabled = not autoAltEnabled
+	smoothAutoAltM = nil
+	btn.Text = autoAltEnabled and "АВТО РАСЧЁТ ВЫСОТЫ: ON" or "АВТО РАСЧЁТ ВЫСОТЫ: OFF"
+	btn.BackgroundColor3 = autoAltEnabled and Color3.fromRGB(36, 118, 92) or Color3.fromRGB(108, 56, 56)
+	altPresetBtn.BackgroundTransparency = autoAltEnabled and 0.45 or 0
+end)
+altPresetBtn.BackgroundTransparency = 0.45
+
+makeMenuBtn("MARKER KRN: ON", 6, Color3.fromRGB(40, 95, 75), function(btn)
+	showTargetMarker = not showTargetMarker
+	btn.Text = showTargetMarker and "MARKER KRN: ON" or "MARKER KRN: OFF"
+	btn.BackgroundColor3 = showTargetMarker and Color3.fromRGB(40, 95, 75) or Color3.fromRGB(110, 45, 45)
+	syncTargetMarkerVisibility()
+end)
+
+makeMenuBtn("CLEAR TARGET", 7, Color3.fromRGB(120, 48, 48), function()
+	targetPos = nil
+	smoothRemainingMeters = nil
+	lastDisplayedMeters = nil
+	smoothAutoAltM = nil
+	targetBtn.Text = "SET TARGET"
+	targetBtn.BackgroundColor3 = Color3.fromRGB(45, 55, 85)
+	syncTargetMarkerVisibility()
+end)
+
+makeMenuBtn("RESPAWN DUDS", 8, Color3.fromRGB(75, 58, 115), function()
+	for inst, info in pairs(duds) do
+		duds[inst] = nil
+		if inst and inst.Parent then
+			attachVisuals(inst, info.key or matchKey(inst.Name) or "fab500")
+		end
+	end
+end)
 
 for _, obj in ipairs(SEARCH_ROOT:GetDescendants()) do tryTrack(obj) end
 SEARCH_ROOT.DescendantAdded:Connect(function(obj)
 	task.defer(function() if obj and obj.Parent then tryTrack(obj) end end)
 end)
 
--- ===== Баллистика CCRP =====
-local function computeBallistics(refPos, horizSpeed, goalPos, now)
-	local dy = refPos.Y - goalPos.Y
-	local horizDist = Vector3.new(goalPos.X - refPos.X, 0, goalPos.Z - refPos.Z).Magnitude
-
-	local activeKey = lastDropInfo.key
-	local isBallisticM = (activeKey == "ballisticrocketm")
-	local activeKind = isBallisticM and "BALLISTIC_M" or classifyMunition(activeKey)
-	local tag = DISPLAY_NAMES[activeKey] or activeKind
-
-	if dy <= 10 or horizSpeed < 15 or horizDist < 1 then
-		return false, 0, tag, false
-	end
-
-	local planeKmh = horizSpeed * STUDS_TO_METERS * 3.6
-	local effectiveKmh = planeKmh
-
-	if (now - lastDropInfo.time) <= 5 and lastDropInfo.speedSts > 10 then
-		local dropKmh = lastDropInfo.speedSts * STUDS_TO_METERS * 3.6
-		effectiveKmh = math.max(planeKmh, dropKmh)
-	end
-
-	if activeKind == "ROCKET" then
-		effectiveKmh = math.clamp(effectiveKmh, ROCKET_MIN_KMH, ROCKET_MAX_KMH)
-	elseif activeKind == "BOMB" then
-		effectiveKmh = math.clamp(effectiveKmh, BOMB_MIN_KMH, BOMB_MAX_KMH)
-	end
-
-	local effectiveSpeedSts = (effectiveKmh / 3.6) / math.max(STUDS_TO_METERS, 1e-4)
-	local g = math.max(Workspace.Gravity, 1)
-	local fallTime = math.sqrt((2 * dy) / g)
-
-	local kindFactor = (activeKind == "ROCKET") and 1.35 or (isBallisticM and 1.55 or 0.95)
-	local altFactor = 1 + math.clamp(dy / 2500, 0, 0.35)
-	local leadDist = effectiveSpeedSts * fallTime * kindFactor * altFactor
-	local tolerance = math.clamp(dy * 0.14, 50, 210)
-
-	local remainingStuds = horizDist - leadDist
-	local remainingMeters = remainingStuds * STUDS_TO_METERS
-	local shouldAlert = math.abs(remainingStuds) <= tolerance
-
-	return true, remainingMeters, tag, shouldAlert
-end
-
--- ===== Цикл обновления ESP и авто-баллистики =====
 local lastPlanePos, lastPlaneTime = nil, os.clock()
-local smoothVel = Vector3.zero
+local lastDudCheck = 0
 
 RunService.RenderStepped:Connect(function()
 	local now = os.clock()
@@ -534,6 +641,7 @@ RunService.RenderStepped:Connect(function()
 	local char = localPlayer.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 
+	-- Обновление ESP + очистка зависших (на одной высоте >= dudTimeout)
 	for inst, data in pairs(tracked) do
 		if not inst.Parent then
 			removeTracked(inst, false)
@@ -547,75 +655,11 @@ RunService.RenderStepped:Connect(function()
 				data.smoothSpeed = data.smoothSpeed + (rawSpeed - data.smoothSpeed) * math.clamp(dt * 12, 0, 1)
 				data.lastPos, data.lastTime = pos, now
 
-				-- Удаление упавших, но не взорвавшихся боеприпасов (на одной высоте >= 30 сек)
-				if math.abs(pos.Y - data.stuckAnchorY) <= DUD_HEIGHT_TOLERANCE then
-					if (now - data.stuckSince) >= DUD_TIMEOUT then
-						removeTracked(inst, true)
+				if math.abs(pos.Y - data.stuckAnchorY) <= dudHeightTolerance then
+					if (now - data.stuckSince) >= dudTimeout then
+						removeTracked(inst, true, data.key, pos.Y)
 						continue
 					end
 				else
 					data.stuckAnchorY = pos.Y
-					data.stuckSince = now
-				end
-
-				local distText = root and string.format("%.0f st", (pos - root.Position).Magnitude) or "?"
-				local kmh = data.smoothSpeed * STUDS_TO_METERS * 3.6
-				local speedText = SHOW_STUDS_IN_PARENTHESES
-					and string.format("%.0f km/h (%.0f st/s)", kmh, data.smoothSpeed)
-					or string.format("%.0f km/h", kmh)
-
-				data.label.Text = string.format("%s\nD: %s | V: %s", data.shortName, distText, speedText)
-			end
-		end
-	end
-
-	if not targetPos then
-		alertLabel.Visible = false
-		return
-	end
-
-	ensureTargetMarker()
-	targetMarker.Position = targetPos
-	targetMarker.Transparency = 0.35
-	targetBillboard.Enabled = true
-
-	local refPos = root and root.Position or (Camera and Camera.CFrame.Position)
-	local refSource = root and "HRP" or "CAM"
-	if not refPos then
-		alertLabel.Visible = false
-		return
-	end
-
-	if lastPlanePos then
-		local dt = math.max(now - lastPlaneTime, 1e-4)
-		local rawVel = (refPos - lastPlanePos) / dt
-		smoothVel = smoothVel:Lerp(rawVel, math.clamp(dt * 10, 0, 1))
-	end
-	lastPlanePos, lastPlaneTime = refPos, now
-
-	local horizVel = Vector3.new(smoothVel.X, 0, smoothVel.Z)
-	local horizSpeed = horizVel.Magnitude
-	local toTarget = Vector3.new(targetPos.X - refPos.X, 0, targetPos.Z - refPos.Z)
-	local aligned = (horizSpeed >= 15 and toTarget.Magnitude >= 1) and (horizVel.Unit:Dot(toTarget.Unit) >= 0.85)
-
-	local valid, remainingMeters, tag, shouldAlert = computeBallistics(refPos, horizSpeed, targetPos, now)
-
-	if valid and aligned and shouldAlert then
-		alertTag = tag
-		alertUntil = now + ALERT_HOLD_TIME
-	end
-
-	local showAlert = (now < alertUntil)
-	alertLabel.Visible = showAlert
-	if showAlert then
-		alertLabel.Text = string.format("!сбрось бомбу! [%s]", alertTag)
-	end
-
-	if targetLabel then
-		local remainText = valid and string.format("%.0f м", remainingMeters) or "-- м"
-		if valid and not aligned then
-			remainText = remainText .. " (вне курса)"
-		end
-		targetLabel.Text = string.format("КРН: %s (%s)\nДо сброса: %s", tag, refSource, remainText)
-	end
-end)
+					data.stuc
