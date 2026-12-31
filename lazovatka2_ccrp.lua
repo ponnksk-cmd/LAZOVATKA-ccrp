@@ -1,4 +1,4 @@
--- Единый Tracker + CCRP (!сбрось бомбу!) для Lazovatka 2 (Arceus X Neo)
+-- Единый ESP + Авто-баллистика (!сбрось бомбу!) для Lazovatka 2 (Arceus X Neo)
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
@@ -9,17 +9,25 @@ local localPlayer = Players.LocalPlayer
 local SEARCH_ROOT = Workspace
 local Camera = Workspace.CurrentCamera
 
+-- Калибровка масштаба: 1 stud ≈ 0.28 m => * 1.008 для km/h
 local STUDS_TO_METERS = 0.28
 local SHOW_STUDS_IN_PARENTHESES = false
 
+-- Тайминги оповещения и очистки невзорвавшихся боеприпасов
 local ALERT_HOLD_TIME = 3.0
 local DUD_TIMEOUT = 30.0
 local DUD_HEIGHT_TOLERANCE = 0.6
 
+-- Твои ориентиры скоростей (в km/h)
+local BOMB_MIN_KMH, BOMB_MAX_KMH = 350, 450
+local ROCKET_MIN_KMH, ROCKET_MAX_KMH = 700, 900
+
 local TARGET_KEYS = {
 	"ballisticrocketm",
 	"ballisticrocket",
+	"banderol",
 	"x101",
+	"h1",
 	"s8000",
 	"58000",
 	"kab500kr",
@@ -29,10 +37,22 @@ local TARGET_KEYS = {
 	"umpk",
 }
 
+local ROCKET_KEYS = {
+	ballisticrocketm = true,
+	ballisticrocket = true,
+	banderol = true,
+	x101 = true,
+	h1 = true,
+	s8000 = true,
+	["58000"] = true,
+}
+
 local COLORS = {
 	ballisticrocketm = Color3.fromRGB(255, 60, 130),
 	ballisticrocket = Color3.fromRGB(255, 60, 130),
+	banderol = Color3.fromRGB(60, 235, 195),
 	x101 = Color3.fromRGB(255, 70, 70),
+	h1 = Color3.fromRGB(255, 70, 70),
 	s8000 = Color3.fromRGB(255, 165, 40),
 	["58000"] = Color3.fromRGB(255, 165, 40),
 	kab500kr = Color3.fromRGB(190, 110, 255),
@@ -45,7 +65,9 @@ local COLORS = {
 local DISPLAY_NAMES = {
 	ballisticrocketm = "BallisticRocketM",
 	ballisticrocket = "BallisticRocket",
+	banderol = "Banderol",
 	x101 = "X-101",
+	h1 = "H1",
 	s8000 = "S8000",
 	["58000"] = "S8000",
 	kab500kr = "KAB-500KR",
@@ -81,11 +103,17 @@ local tracked = {}
 local pending = {}
 local ignoredDuds = setmetatable({}, { __mode = "k" })
 
-local alertUntil = 0
-local alertMode = "AUTO"
-local alertMeters = 0
+local lastDropInfo = {
+	key = nil,
+	kind = "BOMB",
+	speedSts = 0,
+	time = 0,
+}
 
--- ===== UI (Arceus X Neo) =====
+local alertUntil = 0
+local alertTag = "BOMB"
+
+-- ===== UI =====
 local uiGui = Instance.new("ScreenGui")
 uiGui.Name = "NeoEspToggleGui"
 uiGui.ResetOnSpawn = false
@@ -94,12 +122,12 @@ uiGui.Parent = parentGui
 local function makeBtn(name, text, yPos, color)
 	local btn = Instance.new("TextButton")
 	btn.Name = name
-	btn.Size = UDim2.fromOffset(124, 32)
+	btn.Size = UDim2.fromOffset(124, 34)
 	btn.Position = UDim2.fromOffset(16, yPos)
 	btn.BackgroundColor3 = color
 	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 11
+	btn.TextSize = 12
 	btn.Text = text
 	btn.Parent = uiGui
 
@@ -116,18 +144,14 @@ local function makeBtn(name, text, yPos, color)
 end
 
 local toggleBtn = makeBtn("ToggleButton", "ESP: ON", 140, Color3.fromRGB(28, 130, 72))
-local targetBtn = makeBtn("SetTargetButton", "SET TARGET", 178, Color3.fromRGB(45, 55, 85))
-
-local profiles = { "AUTO", "FAB", "ROCKET" }
-local profileIndex = 1
-local profileBtn = makeBtn("ProfileButton", "MODE: AUTO", 216, Color3.fromRGB(65, 48, 95))
+local targetBtn = makeBtn("SetTargetButton", "SET TARGET", 180, Color3.fromRGB(45, 55, 85))
 
 local alertLabel = Instance.new("TextLabel")
 alertLabel.Name = "DropAlertLabel"
-alertLabel.Size = UDim2.new(0, 460, 0, 62)
+alertLabel.Size = UDim2.new(0, 460, 0, 64)
 alertLabel.Position = UDim2.new(0.5, -230, 0.08, 0)
 alertLabel.BackgroundColor3 = Color3.fromRGB(200, 30, 30)
-alertLabel.BackgroundTransparency = 0.2
+alertLabel.BackgroundTransparency = 0.18
 alertLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 alertLabel.Font = Enum.Font.GothamBlack
 alertLabel.TextSize = 30
@@ -139,7 +163,7 @@ local alertCorner = Instance.new("UICorner")
 alertCorner.CornerRadius = UDim.new(0, 12)
 alertCorner.Parent = alertLabel
 
--- ===== CCRP: цель и метка КРН =====
+-- ===== Цель и метка CCRP с надписью КРН =====
 local targetPos = nil
 local targetMarker = nil
 local targetBillboard = nil
@@ -163,7 +187,7 @@ local function ensureTargetMarker()
 		targetBillboard = Instance.new("BillboardGui")
 		targetBillboard.Name = "CCRP_TargetInfo"
 		targetBillboard.Adornee = targetMarker
-		targetBillboard.Size = UDim2.fromOffset(250, 64)
+		targetBillboard.Size = UDim2.fromOffset(250, 68)
 		targetBillboard.StudsOffset = Vector3.new(0, 9, 0)
 		targetBillboard.AlwaysOnTop = true
 		targetBillboard.Parent = visualFolder
@@ -176,7 +200,7 @@ local function ensureTargetMarker()
 		targetLabel.Font = Enum.Font.Code
 		targetLabel.TextSize = 12
 		targetLabel.TextWrapped = true
-		targetLabel.Text = "КРН: AUTO\nДо сброса: -- м"
+		targetLabel.Text = "КРН: --\nДо сброса: -- м"
 		targetLabel.Parent = targetBillboard
 
 		local corner = Instance.new("UICorner")
@@ -256,11 +280,6 @@ do
 	end)
 end
 
-profileBtn.MouseButton1Click:Connect(function()
-	profileIndex = (profileIndex % #profiles) + 1
-	profileBtn.Text = "MODE: " .. profiles[profileIndex]
-end)
-
 targetBtn.MouseButton1Click:Connect(function()
 	local cam = Workspace.CurrentCamera
 	if not cam then return end
@@ -286,7 +305,7 @@ targetBtn.MouseButton1Click:Connect(function()
 	end
 end)
 
--- ===== ESP боеприпасов =====
+-- ===== Поиск и ESP =====
 local function normalizeName(name)
 	local s = string.lower(tostring(name))
 	s = string.gsub(s, "%s*%b()", "")
@@ -338,6 +357,13 @@ local function getAnchorPart(inst)
 	return nil
 end
 
+local function classifyMunition(key)
+	if key and ROCKET_KEYS[key] then
+		return "ROCKET"
+	end
+	return "BOMB"
+end
+
 local function removeTracked(inst, markAsDud)
 	local data = tracked[inst]
 	if data then
@@ -348,6 +374,20 @@ local function removeTracked(inst, markAsDud)
 	pending[inst] = nil
 	if markAsDud then
 		ignoredDuds[inst] = true
+	end
+end
+
+local function recordDrop(inst, key, part)
+	local char = localPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root or not part then return end
+	if (part.Position - root.Position).Magnitude <= 320 then
+		local vel = part.AssemblyLinearVelocity
+		local spd = vel and vel.Magnitude or 0
+		lastDropInfo.key = key
+		lastDropInfo.kind = classifyMunition(key)
+		lastDropInfo.speedSts = spd
+		lastDropInfo.time = os.clock()
 	end
 end
 
@@ -411,12 +451,15 @@ local function attachVisuals(inst, key)
 		gui = gui,
 		label = label,
 		shortName = shortName,
+		key = key,
 		lastPos = startPos,
 		lastTime = now,
 		smoothSpeed = 0,
 		stuckAnchorY = startPos.Y,
 		stuckSince = now,
 	}
+
+	recordDrop(inst, key, part)
 end
 
 local function tryTrack(obj)
@@ -431,6 +474,51 @@ SEARCH_ROOT.DescendantAdded:Connect(function(obj)
 	task.defer(function() if obj and obj.Parent then tryTrack(obj) end end)
 end)
 
+-- ===== Баллистика CCRP =====
+local function computeBallistics(refPos, horizSpeed, goalPos, now)
+	local dy = refPos.Y - goalPos.Y
+	local horizDist = Vector3.new(goalPos.X - refPos.X, 0, goalPos.Z - refPos.Z).Magnitude
+
+	local activeKey = lastDropInfo.key
+	local isBallisticM = (activeKey == "ballisticrocketm")
+	local activeKind = isBallisticM and "BALLISTIC_M" or classifyMunition(activeKey)
+	local tag = DISPLAY_NAMES[activeKey] or activeKind
+
+	if dy <= 10 or horizSpeed < 15 or horizDist < 1 then
+		return false, 0, tag, false
+	end
+
+	local planeKmh = horizSpeed * STUDS_TO_METERS * 3.6
+	local effectiveKmh = planeKmh
+
+	if (now - lastDropInfo.time) <= 5 and lastDropInfo.speedSts > 10 then
+		local dropKmh = lastDropInfo.speedSts * STUDS_TO_METERS * 3.6
+		effectiveKmh = math.max(planeKmh, dropKmh)
+	end
+
+	if activeKind == "ROCKET" then
+		effectiveKmh = math.clamp(effectiveKmh, ROCKET_MIN_KMH, ROCKET_MAX_KMH)
+	elseif activeKind == "BOMB" then
+		effectiveKmh = math.clamp(effectiveKmh, BOMB_MIN_KMH, BOMB_MAX_KMH)
+	end
+
+	local effectiveSpeedSts = (effectiveKmh / 3.6) / math.max(STUDS_TO_METERS, 1e-4)
+	local g = math.max(Workspace.Gravity, 1)
+	local fallTime = math.sqrt((2 * dy) / g)
+
+	local kindFactor = (activeKind == "ROCKET") and 1.35 or (isBallisticM and 1.55 or 0.95)
+	local altFactor = 1 + math.clamp(dy / 2500, 0, 0.35)
+	local leadDist = effectiveSpeedSts * fallTime * kindFactor * altFactor
+	local tolerance = math.clamp(dy * 0.14, 50, 210)
+
+	local remainingStuds = horizDist - leadDist
+	local remainingMeters = remainingStuds * STUDS_TO_METERS
+	local shouldAlert = math.abs(remainingStuds) <= tolerance
+
+	return true, remainingMeters, tag, shouldAlert
+end
+
+-- ===== Цикл обновления ESP и авто-баллистики =====
 local lastPlanePos, lastPlaneTime = nil, os.clock()
 local smoothVel = Vector3.zero
 
@@ -446,7 +534,6 @@ RunService.RenderStepped:Connect(function()
 	local char = localPlayer.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 
-	-- Обновление ESP + очистка зависших (30 сек на одной высоте)
 	for inst, data in pairs(tracked) do
 		if not inst.Parent then
 			removeTracked(inst, false)
@@ -460,6 +547,7 @@ RunService.RenderStepped:Connect(function()
 				data.smoothSpeed = data.smoothSpeed + (rawSpeed - data.smoothSpeed) * math.clamp(dt * 12, 0, 1)
 				data.lastPos, data.lastTime = pos, now
 
+				-- Удаление упавших, но не взорвавшихся боеприпасов (на одной высоте >= 30 сек)
 				if math.abs(pos.Y - data.stuckAnchorY) <= DUD_HEIGHT_TOLERANCE then
 					if (now - data.stuckSince) >= DUD_TIMEOUT then
 						removeTracked(inst, true)
@@ -505,40 +593,22 @@ RunService.RenderStepped:Connect(function()
 	end
 	lastPlanePos, lastPlaneTime = refPos, now
 
-	local mode = profiles[profileIndex]
-	local dy = refPos.Y - targetPos.Y
 	local horizVel = Vector3.new(smoothVel.X, 0, smoothVel.Z)
 	local horizSpeed = horizVel.Magnitude
 	local toTarget = Vector3.new(targetPos.X - refPos.X, 0, targetPos.Z - refPos.Z)
-	local horizDist = toTarget.Magnitude
+	local aligned = (horizSpeed >= 15 and toTarget.Magnitude >= 1) and (horizVel.Unit:Dot(toTarget.Unit) >= 0.85)
 
-	local valid = (dy > 10 and horizSpeed >= 15 and horizDist >= 1)
-	local aligned = valid and (horizVel.Unit:Dot(toTarget.Unit) >= 0.85)
+	local valid, remainingMeters, tag, shouldAlert = computeBallistics(refPos, horizSpeed, targetPos, now)
 
-	local remainingMeters = 0
-	local shouldAlert = false
-
-	if valid then
-		local g = math.max(Workspace.Gravity, 1)
-		local fallTime = math.sqrt((2 * dy) / g)
-		local timeScale = (mode == "ROCKET") and 1.35 or (mode == "FAB" and 0.92 or 1.0)
-		local leadDist = horizSpeed * fallTime * timeScale
-		local tolerance = math.clamp(dy * 0.14, 45, 180)
-
-		remainingMeters = (horizDist - leadDist) * STUDS_TO_METERS
-		shouldAlert = aligned and (math.abs(horizDist - leadDist) <= tolerance)
-	end
-
-	if shouldAlert then
-		alertMode = mode
-		alertMeters = remainingMeters
+	if valid and aligned and shouldAlert then
+		alertTag = tag
 		alertUntil = now + ALERT_HOLD_TIME
 	end
 
 	local showAlert = (now < alertUntil)
 	alertLabel.Visible = showAlert
 	if showAlert then
-		alertLabel.Text = string.format("!сбрось бомбу! [%s · %.0f м]", alertMode, alertMeters)
+		alertLabel.Text = string.format("!сбрось бомбу! [%s]", alertTag)
 	end
 
 	if targetLabel then
@@ -546,6 +616,6 @@ RunService.RenderStepped:Connect(function()
 		if valid and not aligned then
 			remainText = remainText .. " (вне курса)"
 		end
-		targetLabel.Text = string.format("КРН: %s (%s)\nДо сброса: %s", mode, refSource, remainText)
+		targetLabel.Text = string.format("КРН: %s (%s)\nДо сброса: %s", tag, refSource, remainText)
 	end
 end)
