@@ -148,7 +148,7 @@ local function makeDraggable(frameOrBtn, handle, onClick)
 	end)
 
 	target.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
 			local delta = input.Position - dragStart
 			if delta.Magnitude > 6 then moved = true end
 			frameOrBtn.Position = UDim2.new(
@@ -259,7 +259,7 @@ local targetLabel = nil
 local function computeAutoAltitudeM(mode, horizSpeedStudsPerSec)
 	local speedKmh = horizSpeedStudsPerSec * STUDS_TO_METERS * 3.6
 	local g = math.max(Workspace.Gravity, 1)
-	local gravFactor = 196.2 / g -- нормализация к стандартной гравитации Roblox
+	local gravFactor = 196.2 / g
 	local modeFactor = (mode == "ROCKET") and 1.35 or (mode == "FAB" and 0.78 or 1.0)
 	local rawAltM = (speedKmh * 1.15 + 180) * modeFactor * gravFactor
 	return math.clamp(rawAltM, 250, 2400)
@@ -480,7 +480,6 @@ local function tryTrack(obj)
 	if key then attachVisuals(obj, key) end
 end
 
--- Действия кнопок и меню
 local function setVisualsVisible(state)
 	for inst, data in pairs(tracked) do
 		if inst and inst.Parent then
@@ -519,7 +518,6 @@ local function cycleMode()
 end
 
 makeDraggable(toggleBtn, toggleBtn, toggleEsp)
-
 profileBtn.MouseButton1Click:Connect(cycleMode)
 
 menuBtn.MouseButton1Click:Connect(function()
@@ -641,7 +639,6 @@ RunService.RenderStepped:Connect(function()
 	local char = localPlayer.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 
-	-- Обновление ESP + очистка зависших (на одной высоте >= dudTimeout)
 	for inst, data in pairs(tracked) do
 		if not inst.Parent then
 			removeTracked(inst, false)
@@ -662,4 +659,8 @@ RunService.RenderStepped:Connect(function()
 					end
 				else
 					data.stuckAnchorY = pos.Y
-					data.stuc
+					data.stuckSince = now
+				end
+
+				local distText = root and string.format("%.0f st", (pos - root.Position).Magnitude) or "?"
+				local kmh = data.smoothSpeed * STUDS_TO_METERS
